@@ -439,3 +439,12 @@ body { background: radial-gradient(1100px 520px at 0% -12%, var(--aurora-a), tra
   .vgrid { grid-template-columns: 1fr 1fr; gap: 10px; padding: 4px 12px 14px; }
   .vplay .i { width: 34px; height: 34px; padding: 8px; }
 }
+
+/* AI copilot drafts */
+.list li.cpi { align-items: flex-start; flex-wrap: wrap; }
+.cpi .cpmain { flex: 1; min-width: 220px; display: grid; gap: 6px; }
+.cpi .cpt { display: inline; }
+.cpi .cpt2 { font-weight: 600; overflow-wrap: anywhere; }
+.cpi textarea.in { width: 100%; min-height: 84px; resize: vertical; font: inherit; line-height: 1.5; }
+.cpi .cpact { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.cpmsg { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface2); line-height: 1.55; font-size: 14px; }
