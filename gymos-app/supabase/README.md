@@ -174,3 +174,8 @@ Deploy: migrations are applied in order. Redeploy the `razorpay` function after 
 - **The page drops stale rows.** A lead that became a member or was lost, a member who renewed, and an invoice that was paid disappear from the list even if the proposal is still open.
 - **Access.** Owner and super admin can read both tables (RLS); everything is written through the security-definer functions. Trainers cannot see or change anything.
 - Migration: `supabase/migrations/20261119_operator.sql` (checked on a scratch Postgres 16: 37 checks, including trainer and other-gym refusals and mutation runs; **not yet applied to production**: until it is, the page shows "Being set up" and the dashboard shows no banner).
+
+- AI copilot for the owner (drafts follow-up WhatsApp messages and to-dos; nothing is sent by a server) and the approval gate behind it:
+  - Migration `migrations/20261126_ai_gate.sql`: tables `ai_settings` (platform admin allows per gym, owner switches on, daily cap 1 to 500, default 40), `ai_usage`, `ai_actions` (proposals); functions `ai_set_settings`, `ai_super_set`, `ai_status`, `ai_begin`, `ai_refund`, `ai_propose`, `ai_inbox`, `ai_decide`; pg_cron `ai-daily` at 03:40 UTC (open proposals expire after 7 days, decided rows after 90). SQL tests: `tests/run_ai_gate.sh`.
+  - Edge function `ai-copilot` (verify_jwt = true, runs as the signed-in owner). The model is reached through the same `AI_GATEWAY_*` values as `ai-coach`; without them it uses fixed Hinglish templates.
+  - Full description, limits and how to turn it on for a gym: `docs/ai-copilot.md`.

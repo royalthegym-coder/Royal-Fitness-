@@ -15,7 +15,11 @@ Connect the repo, use `render.yaml` (rootDir `gymos-app`, publish `public`). No 
 2. Make that user `super_admin` once in the SQL editor (the app cannot do it for you); then create gyms and assign roles in the app.
 
 ## Tests
+`for f in tests/*.test.mjs; do node $f || break; done` — unit tests.
 `NODE_PATH=$(npm root -g) node tests/e2e.cjs` — Playwright against a mocked Supabase (no real data touched).
+
+## AI
+Owner copilot (drafts follow-ups, you approve and send) and member coach: see `docs/ai-copilot.md`. Both are off until the platform admin allows them for a gym.
 
 ## Not included (be honest)
 No automatic WhatsApp sending (wa.me links open WhatsApp with a ready message), no real UPI payment verification (staff record payments), no passkeys, no offline sync.
