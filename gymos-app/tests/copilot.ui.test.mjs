@@ -14,7 +14,7 @@ const TOASTS = []; toast = (m, k) => { TOASTS.push([m, k || 'ok']); };
 const MODALS_SEEN = []; let CLOSED = 0; const FAKE = { done: {}, copy: {}, ops: [] };
 openModal = (o) => { MODALS_SEEN.push(o); return { el: { querySelector: (s) => (s === '[data-done]' ? FAKE.done : s === '[data-copy]' ? FAKE.copy : s === '#cpLimit' ? FAKE.limit : null), querySelectorAll: (s) => (s === '[data-o]' ? FAKE.ops : []) }, close() { CLOSED++; } }; };
 return { setLang: (v) => { LANG = v; }, setSession: (s) => { SESSION = s; }, getSession: () => SESSION, vCopilot, cpStatus, copilotFn, cpErrText, cpMissing, cpDecide, cpRun, cpToggle, cpCopy, copilotGymForm,
-  friendlyError, CTX, Q, DB, CFG, bust, U, CP_EDITS, getLast: () => CP_LAST, getRenders: () => RENDERS, TOASTS, MODALS_SEEN, getClosed: () => CLOSED, FAKE, ApiError, CP_BUSY, cacheClear: () => CACHE.clear() };`;
+  friendlyError, CTX, Q, DB, CFG, bust, U, CP_EDITS, getLast: () => CP_LAST, getRenders: () => RENDERS, TOASTS, MODALS_SEEN, getClosed: () => CLOSED, FAKE, ApiError, CP_BUSY, cacheClear: () => CACHE.clear(), cacheSet: (k, v) => CACHE.set(k, v), cacheHas: (k) => CACHE.has(k) };`;
 let C;
 try { C = new Function('document', 'window', 'localStorage', code + footer)(doc, { GYMOS_CONFIG: { url: 'https://x.supabase.co', key: 'anon' } }, { getItem() { return null; }, setItem() {}, removeItem() {} }); }
 catch (e) { console.error('load', e.message); process.exit(1); }
@@ -244,4 +244,24 @@ ok(/\['copilot', 'pulse', 'AI copilot', 'AI कोपायलट', vCopilot, 'i
 ['.cpi', '.cpmain', '.cpmsg', '.cpact'].forEach((c) => ok(css.includes(c), 'style for ' + c));
 ok(!/[^\x00-\x7F]/.test(page42.replace(/[\u0900-\u097F\u2026\u00b7\u2014\u2192]/g, '')), 'only Hindi and a few typographic marks beyond ASCII');
 ok(!/innerHTML\s*=|insertAdjacentHTML|eval\(|new Function|document\.write/.test(page42), 'the page builds strings for the shared renderer and never writes the DOM itself');
+// ---------- gaps found by mutation testing ----------
+reset(); C.cacheClear(); setRpc(() => ({ not: 'a list' }));
+{ const nl = await Q.aiInbox('proposed'); ok(Array.isArray(nl) && nl.length === 0, 'an inbox answer that is not a list is shown as an empty list'); }
+html = await page({ status: { ...ST_ON, configured: null } });
+ok(!/No AI key saved yet/.test(html) && !/Ready-made templates/.test(html), 'when the function cannot say whether a key is saved the page does not claim there is none');
+ok(!/No AI key saved yet/.test(await page({ status: { ...ST_ON, configured: true } })), 'a saved key shows no warning');
+{ reset(); let inboxReads = 0;
+  setFetch((url, o, b) => (b && b.action === 'suggest' ? J({ ok: true, added: 1, skipped: 0, source: 'model', summary: 'x', remaining: 30 }) : J(ST_ON)));
+  setRpc((name) => { if (name === 'ai_inbox') { inboxReads++; return INBOX; } return name === 'ai_status' ? ST_ON : null; });
+  await vCopilot(); const before = inboxReads; await vCopilot(); ok(inboxReads === before, 'the list is cached between two visits');
+  await cpRun(); await vCopilot(); ok(inboxReads === before + 1, 'after a run the list is read again from the database'); }
+html = await page({ inbox: [{ ...INBOX[0], name: null }] }); ok(/Unknown/.test(html), 'a draft whose person has no name still shows a label');
+U.cp.t = 'history'; html = await page({ hist: [{ ...HISTORY[2], final_body: 'LEAKED-TEXT' }] });
+ok(!/LEAKED-TEXT/.test(html) && !/data-act="cpCopy"/.test(html), 'a rejected draft never shows or offers to copy a text'); U.cp.t = 'proposed';
+{ reset(); Q.overview = async () => [{ gym_id: 'g1', name: 'Royal Gym' }];
+  setRpc((name) => (name === 'ai_status' ? { enabled: true, allowed: true, limit: 40, used: 0, open: 0 } : null));
+  FAKE.ops = [{ dataset: { o: '1' }, disabled: false }, { dataset: { o: '0' }, disabled: false }]; FAKE.limit = { value: '60' };
+  await copilotGymForm('g1'); C.cacheSet('audit', Promise.resolve([])); C.cacheSet('other', Promise.resolve([]));
+  await FAKE.ops[0].onclick(); ok(!C.cacheHas('audit') && C.cacheHas('other'), 'saving the limit refreshes the audit log and nothing else'); }
+
 console.log(n + ' checks passed');

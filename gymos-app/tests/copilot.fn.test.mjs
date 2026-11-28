@@ -135,4 +135,12 @@ r = await run({ env: CFG, begin: { ...BEGIN, candidates: { expiring: [{ member_i
 ok(r.status === 200 && r.out.empty === true && r.out.note === 'model_unavailable' && r.calls.admin.length === 1 && !r.calls.rpc.some((c) => c.name === 'ai_propose'), 'nothing usable at all: refund, no proposal, no error');
 r = await run({ propose: { added: 0, skipped: 3, open: 5 } }); ok(r.status === 200 && r.out.added === 0 && r.out.skipped === 3 && r.out.open === 5 && r.calls.admin.length === 0, 'everything skipped by the database is reported, not hidden');
 
+/* ---- gaps found by mutation testing: the model needs both the key and the model name ---- */
+r = await run({ env: { AI_GATEWAY_API_KEY: 'k' } });
+ok(r.out.source === 'template' && r.out.note === 'not_configured' && r.calls.fetch.length === 0, 'a key without a model name is not a configured gateway');
+r = await run({ env: { AI_GATEWAY_MODEL: 'm' } });
+ok(r.out.source === 'template' && r.out.note === 'not_configured' && r.calls.fetch.length === 0, 'a model name without a key is not a configured gateway');
+r = await run({ env: { AI_GATEWAY_API_KEY: 'k' }, body: { action: 'status' } });
+ok(r.out.configured === false, 'status reports not configured when only the key is set');
+
 console.log('copilot function: ' + n + ' checks passed');
