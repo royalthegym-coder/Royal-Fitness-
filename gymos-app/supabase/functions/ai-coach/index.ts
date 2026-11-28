@@ -31,7 +31,7 @@ async function askModel(messages: unknown[]): Promise<string | null> {
     const r = await fetch(`${GW_URL}/chat/completions`, {
       method: 'POST', signal: ctl.signal,
       headers: { Authorization: `Bearer ${GW_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: GW_MODEL, messages, max_tokens: 450, temperature: 0.4 }),
+      body: JSON.stringify({ model: GW_MODEL, messages, max_tokens: 800, temperature: 0.4 }),
     });
     clearTimeout(t);
     if (!r.ok) return null;

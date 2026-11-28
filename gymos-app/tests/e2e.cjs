@@ -55,6 +55,27 @@ function handler(db, role) {
       db.coach_messages.push({ id: id + 1, role: 'assistant', kind: risky ? 'safety' : 'ai', content: reply });
       return json({ reply, kind: risky ? 'safety' : 'ai', remaining: 10 - used() });
     }
+    /* AI copilot edge function: owner only; status and suggest. db.cpNext holds the drafts the next run will write (hidden phone stays on the row). */
+    if (p === '/functions/v1/ai-copilot') {
+      const b = JSON.parse(req.postData() || '{}'); (db.cpCalls = db.cpCalls || []).push(b);
+      if (db.cpFnMissing) return json({ message: 'Requested function was not found' }, 404);
+      const A = db.ai = db.ai || { allowed: false, enabled: false, limit: 40, used: 0, conf: false }; db.ai_actions = db.ai_actions || [];
+      const open = () => db.ai_actions.filter((x) => x.status === 'proposed').length;
+      if (role !== 'gym_admin') return json({ error: 'not_allowed' }, 403);
+      if (b.action === 'status') { if (db.aiMissing) return json({ error: 'failed' }, 500); return json({ enabled: A.enabled, allowed: A.allowed, limit: A.limit, used: A.used, open: open(), configured: !!A.conf }); }
+      if (b.action !== 'suggest') return json({ error: 'bad_action' }, 400);
+      if (db.gyms[0].lock_override === 'force_lock') return json({ error: 'closed' }, 403);
+      if (!A.allowed) return json({ error: 'not_allowed' }, 403);
+      if (!A.enabled) return json({ error: 'disabled' }, 403);
+      if (open() >= 30) return json({ error: 'full', open: open() }, 409);
+      if (A.used >= A.limit) return json({ error: 'limit', limit: A.limit }, 429);
+      if (db.cpFail) return json({ error: 'failed' }, 500);
+      const next = db.cpNext || []; db.cpNext = [];
+      if (!next.length) return json({ ok: true, empty: true, source: 'none', added: 0, skipped: 0, summary: '', headline: {} });
+      A.used++;
+      next.forEach((x) => db.ai_actions.unshift(Object.assign({ id: uid(), status: 'proposed', final_body: null, decided_at: null, created_at: new Date().toISOString(), priority: 'Medium', reason: null, due_on: null, member_id: null, lead_id: null, body: null }, x)));
+      return json({ ok: true, source: A.conf ? 'model' : 'template', note: A.conf ? '' : 'not_configured', summary: db.cpSummary || 'People who need a message today.', added: next.length, skipped: db.cpSkipped || 0, open: open(), remaining: A.limit - A.used, headline: {} });
+    }
     if (p === '/functions/v1/wa-dispatch') { const b = JSON.parse(req.postData() || '{}'); (db.waCalls = db.waCalls || []).push(b); return json({ configured: false }); }
     if (p === '/functions/v1/generate-plan') { const b = JSON.parse(req.postData() || '{}'), eng = await ENGINE, fit = db.member_fit.find((f) => f.member_id === b.member_id), mem = db.members.find((x) => x.id === b.member_id); db.genCalls = (db.genCalls || 0) + 1; if (!fit) return json({ error: 'missing_profile' }, 400); db.member_plans = db.member_plans.filter((r) => !(r.member_id === b.member_id && r.status === 'draft')); draftRows(eng, db, mem, fit, 'draft').forEach((r) => db.member_plans.unshift(r)); return json({ ok: true, plans: [], ai: false, needs_review: false }); }
     if (p === '/functions/v1/daily-summary') { db.sumCalls = (db.sumCalls || 0) + 1; if (db.sumFail) return json({ error: 'facts_failed' }, 500); return json({ day: today(), text: 'आज (' + today() + ') की वसूली ₹500 रही (1 भुगतान)। कुल बकाया ₹680 है (1 सदस्य)। आज 1 सदस्य जिम आए।', source: 'rules', cached: false, facts: {} }); }
@@ -166,6 +187,63 @@ function handler(db, role) {
         if (db.opRefuse || !row) return json({ message: 'action not found or already decided' }, 400);
         row.status = a.p_status; return route.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*' } });
       }
+      /* AI approval gate. Named scalar arguments again: a body with other keys is "function not found". Mirrors supabase/migrations/20261126_ai_gate.sql:
+         owner only for settings/inbox/decide, platform admin only for ai_super_set, 'gym is locked' while the gym is locked. */
+      if (/^ai_(set_settings|super_set|status|inbox|decide)$/.test(fn)) {
+        const hdr = { 'access-control-allow-origin': '*' };
+        const raise = (message, code = 'P0001') => route.fulfill({ status: code === '42501' ? 403 : 400, contentType: 'application/json', headers: hdr, body: JSON.stringify({ message, code, details: null, hint: null }) });
+        if (db.aiMissing) return route.fulfill({ status: 404, contentType: 'application/json', headers: hdr, body: JSON.stringify({ code: 'PGRST202', message: `Could not find the function public.${fn} in the schema cache`, details: null, hint: null }) });
+        const keys = Object.keys(a).sort().join();
+        const okShapes = { ai_set_settings: ['p_enabled'], ai_super_set: ['p_allowed,p_gym', 'p_allowed,p_gym,p_limit'], ai_status: ['', 'p_gym'], ai_inbox: ['p_which'], ai_decide: ['p_decision,p_id', 'p_body,p_decision,p_id'] }[fn];
+        if (!okShapes.includes(keys)) { (db.rpcShapeErrors = db.rpcShapeErrors || []).push(fn); return route.fulfill({ status: 404, contentType: 'application/json', headers: hdr, body: JSON.stringify({ code: 'PGRST202', message: `Could not find the function public.${fn}(${keys}) in the schema cache`, details: null, hint: null }) }); }
+        (db.aiCalls = db.aiCalls || []).push({ fn, a });
+        const A = db.ai = db.ai || { allowed: false, enabled: false, limit: 40, used: 0, conf: false }; db.ai_actions = db.ai_actions || [];
+        const locked = db.gyms[0].lock_override === 'force_lock', owner = role === 'gym_admin', sup = role === 'super_admin';
+        if (fn === 'ai_super_set') {
+          if (!sup) return raise('not allowed', '42501');
+          if (a.p_gym !== db.G) return raise('gym not found');
+          if (a.p_limit != null && (!Number.isInteger(a.p_limit) || a.p_limit < 1 || a.p_limit > 500)) return raise('limit must be 1 to 500');
+          db.aiSuperArgs = a; A.allowed = !!a.p_allowed; A.limit = a.p_limit == null ? A.limit : a.p_limit;
+          return route.fulfill({ status: 204, headers: hdr });
+        }
+        if (fn === 'ai_status') {
+          if (!(sup || (owner && (!a.p_gym || a.p_gym === db.G)))) return raise('not allowed', '42501');
+          if (sup && !a.p_gym) return raise('not allowed', '42501');
+          return json({ enabled: A.enabled, allowed: A.allowed, limit: A.limit, used: A.used, open: db.ai_actions.filter((x) => x.status === 'proposed').length });
+        }
+        if (!owner) return raise('not allowed', '42501');
+        if (fn === 'ai_set_settings') {
+          if (locked) return raise('gym is locked', '42501');
+          if (typeof a.p_enabled !== 'boolean') return raise('bad enabled');
+          db.aiSetArgs = a; A.enabled = a.p_enabled; return route.fulfill({ status: 204, headers: hdr });
+        }
+        if (fn === 'ai_inbox') {
+          if (!['proposed', 'history'].includes(a.p_which)) return raise('which must be proposed or history');
+          const rows = db.ai_actions.filter((x) => (a.p_which === 'proposed' ? x.status === 'proposed' : x.status !== 'proposed'));
+          return json(rows.slice(0, 50).map((x) => { const { phone, ...pub } = x; return pub; }));   // the phone number never leaves the database until a message is approved
+        }
+        /* ai_decide */
+        if (locked) return raise('gym is locked', '42501');
+        if (!['approve', 'reject'].includes(a.p_decision)) return raise('decision must be approve or reject');
+        (db.aiDecideCalls = db.aiDecideCalls || []).push(a);
+        const row = db.ai_actions.find((x) => x.id === a.p_id);
+        if (!row) return raise('action not found');
+        if (row.status !== 'proposed') return raise('action already decided');
+        if (a.p_decision === 'reject') { row.status = 'rejected'; row.decided_at = new Date().toISOString(); return json({ ok: true, status: 'rejected', kind: row.kind }); }
+        if (row.kind === 'task') {
+          const tid = uid(); db.gym_tasks.unshift({ id: tid, gym_id: db.G, title: row.title, note: row.body || null, priority: row.priority, due_on: row.due_on, done_at: null, created_by: db.me, created_at: new Date().toISOString() });
+          row.status = 'approved'; row.decided_at = new Date().toISOString(); return json({ ok: true, status: 'approved', kind: 'task', task_id: tid });
+        }
+        const txt = String(a.p_body != null ? a.p_body : row.body || '').replace(/\s+$/g, '').slice(0, 1000);
+        if (!txt.trim()) return raise('message is empty');
+        const who = row.member_id ? db.members.find((m) => m.id === row.member_id) : db.leads.find((l) => l.id === row.lead_id);
+        if (!who) return raise(row.member_id ? 'member not found' : 'lead not found');
+        if (who.wa_opt_out) return raise('member has opted out of WhatsApp');
+        const ph10 = String(who.phone || '').replace(/\D/g, '').slice(-10);
+        if (!/^[6-9]\d{9}$/.test(ph10)) return raise('phone number is not valid');
+        row.status = 'approved'; row.final_body = txt; row.decided_at = new Date().toISOString();
+        return json({ ok: true, status: 'approved', kind: 'message', text: txt, phone: '91' + ph10, name: who.name, member_id: row.member_id, lead_id: row.lead_id });
+      }
       /* gym registration profile. gym_set_profile(p jsonb) takes ONE argument named p; the other two take none, so any body key is "function not found". */
       if (fn === 'gym_get_profile' || fn === 'gym_branding' || fn === 'gym_set_profile') {
         const want = fn === 'gym_set_profile' ? 'p' : '';
@@ -273,7 +351,7 @@ const overflow = (page) => page.evaluate(() => document.documentElement.scrollWi
     ok(/ग़लत|Wrong/.test(await page.textContent('.banner.bad')), 'wrong password shows a friendly error');
     await login(page); await page.waitForSelector('.tiles');
     ok(/Royal The Gym/.test(await page.textContent('#gymName')), 'dashboard loads with gym name');
-    const nav = await page.$$eval('#nav a', (a) => a.length); ok(nav === 29, 'gym admin sees 29 menu items');
+    const nav = await page.$$eval('#nav a', (a) => a.length); ok(nav === 30, 'gym admin sees 30 menu items');
     await page.click('a[href="#members"]'); await page.waitForSelector('table.t');
     ok((await page.$$('table.t tbody tr')).length === 4, 'members list shows 4');
     await page.fill('#mq', 'priya'); await page.waitForFunction(() => document.querySelectorAll('table.t tbody tr').length === 1);
@@ -712,7 +790,7 @@ const overflow = (page) => page.evaluate(() => document.documentElement.scrollWi
   await session(browser, 'gym_admin', async (page) => {
     await login(page); await page.waitForSelector('.tiles');
     ok(!!(await page.$('.nav .more')) && (await page.$$eval('#nav a', (a) => a.filter((x) => x.offsetParent !== null).length)) <= 5, 'phone bar shows only the main pages plus More');
-    await page.click('.nav .more'); await page.waitForSelector('.sheet-links a'); ok((await page.$$('.sheet-links a')).length === 29, 'More sheet lists all 29 pages in groups');
+    await page.click('.nav .more'); await page.waitForSelector('.sheet-links a'); ok((await page.$$('.sheet-links a')).length === 30, 'More sheet lists all 30 pages in groups');
     await page.click('.sheet-links a[href="#expenses"]'); await page.waitForFunction(() => location.hash === '#expenses' && !document.querySelector('.ov')); ok(true, 'More sheet opens a page and closes');
     ok((await page.$$('#nav .grp')).length === 6, 'admin menu is split into 6 groups');
     await page.waitForSelector('[data-act=newExpense]'); await page.waitForTimeout(500);
@@ -1302,6 +1380,181 @@ const overflow = (page) => page.evaluate(() => document.documentElement.scrollWi
     await page.evaluate(() => (location.hash = 'operator')); await page.waitForSelector('[data-op]', { timeout: 10000 });
     ok(!(await overflow(page)), 'operator: the page has no horizontal overflow on a phone');
   }, { width: 390, height: 800 });
+
+  console.log('AI copilot');
+  const cpEn = async (page) => { await page.evaluate(() => localStorage.setItem('gymos-lang', 'en')); await page.reload(); await page.waitForSelector('#loginForm'); };
+  const cpToast = (page, re, ms = 8000) => page.waitForFunction((s) => new RegExp(s, 'i').test(document.body.innerText), re.source, { timeout: ms });
+  const cpSeed = (db) => {
+    const G = db.G, t = today(), now = new Date().toISOString();
+    const priya = db.members.find((m) => m.name === 'Priya Verma'), ajay = db.members.find((m) => m.name === 'Absent Ajay');
+    const asha = { id: uid(), gym_id: G, name: 'Asha Lead', phone: '9811100001', source: 'Walk-in', stage: 'New', interest: null, note: null, follow_up_on: addD(t, -1), created_at: now, updated_at: now };
+    db.leads.push(asha);
+    const msgP = { kind: 'message', title: 'Plan ends in 2 days', body: 'Hi Priya, your plan ends in 2 days. Renew this week?', name: 'Priya Verma', member_id: priya.id, priority: 'High', reason: 'Plan ends in 2 days' };
+    const taskA = { kind: 'task', title: 'Call Absent Ajay', body: 'No visit for 14 days. Ask what is stopping him.', name: 'Absent Ajay', member_id: ajay.id, priority: 'Medium', due_on: addD(t, 1), reason: 'No visit for 14 days' };
+    const msgL = { kind: 'message', title: 'Follow up with Asha', body: 'Hi Asha, a free trial session is waiting for you.', name: 'Asha Lead', lead_id: asha.id, priority: 'Low', reason: 'Follow-up date passed' };
+    return { priya, ajay, asha, msgP, taskA, msgL };
+  };
+  const cpRows = (db, list) => { db.ai_actions = list.map((x) => Object.assign({ id: uid(), status: 'proposed', final_body: null, decided_at: null, created_at: new Date().toISOString(), priority: 'Medium', reason: null, due_on: null, member_id: null, lead_id: null, body: null }, x)); return db.ai_actions; };
+  /* 1. the migration or the function is not installed yet, then allowed is off */
+  await session(browser, 'gym_admin', async (page, db) => {
+    db.aiMissing = true; db.cpFnMissing = true;
+    await cpEn(page); await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    await page.evaluate(() => (location.hash = 'copilot'));
+    await page.waitForFunction(() => /Being set up/.test(document.querySelector('#view').innerText), null, { timeout: 10000 });
+    ok(!(await page.$('#cpRun')) && !(await page.$('[data-act=cpOn]')), 'copilot: not installed, the page says it is being set up and offers no button');
+    db.aiMissing = false; db.cpFnMissing = false;   // installed, but the platform admin has not allowed it
+    await page.evaluate(() => (location.hash = 'dashboard')); await page.waitForSelector('.tiles'); await page.evaluate(() => (location.hash = 'copilot'));
+    await page.waitForFunction(() => /Not available for your gym yet/.test(document.querySelector('#view').innerText), null, { timeout: 10000 });
+    ok(!(await page.$('#cpRun')) && !(await page.$('[data-act=cpOn]')), 'copilot: not allowed for the gym, no run and no turn-on button');
+    ok(!db.rpcShapeErrors, 'copilot: every call used the argument names PostgREST needs');
+  });
+  /* 2. allowed, the owner turns it on, runs it, reviews, edits, approves, rejects */
+  await session(browser, 'gym_admin', async (page, db) => {
+    const S = cpSeed(db); db.ai = { allowed: true, enabled: false, limit: 40, used: 0, conf: false };
+    await cpEn(page); await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    await page.evaluate(() => (location.hash = 'copilot')); await page.waitForSelector('[data-act=cpOn]', { timeout: 10000 });
+    const t0 = await page.textContent('#view');
+    ok(/Plans ending soon/.test(t0) && /never phone numbers/.test(t0) && !(await page.$('#cpRun')), 'copilot: off, it explains what it sees and does and offers only Turn on');
+    await page.click('[data-act=cpOn]'); await page.waitForSelector('#cpRun', { timeout: 10000 });
+    ok(db.aiSetArgs && Object.keys(db.aiSetArgs).join() === 'p_enabled' && db.aiSetArgs.p_enabled === true, 'copilot: turning on sends only p_enabled');
+    ok(/0\s*\/\s*40/.test(await page.textContent('.tiles')) && /Ready-made templates/.test(await page.textContent('.tiles')) && (await page.$$('[data-cp]')).length === 0, 'copilot: on, no drafts yet, 0 of 40 runs used, no AI key so templates');
+    /* run */
+    db.cpNext = [S.msgP, S.taskA, S.msgL]; db.cpSummary = 'Three people need a follow-up today.';
+    await page.click('#cpRun'); await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 3, null, { timeout: 15000 });
+    ok(db.cpCalls.filter((c) => c.action === 'suggest').length === 1, 'copilot: Suggest follow-ups calls the function once');
+    ok(/1\s*\/\s*40/.test(await page.textContent('.tiles')) && /Three people need a follow-up today/.test(await page.textContent('#view')), 'copilot: the run is counted and its summary is shown');
+    ok((await page.isHidden('#cpWork')) && !(await page.isDisabled('#cpRun')), 'copilot: the working line is gone and the button is usable again');
+    const html = await page.content();
+    ok(!/9812345678|9811100001|9000000002/.test(html), 'copilot: no phone number is anywhere on the page before a message is approved');
+    ok((await page.$$('[data-cp-body]')).length === 2 && (await page.locator('[data-cp]', { hasText: 'Call Absent Ajay' }).locator('textarea').count()) === 0 && /Add to Tasks/.test(await page.locator('[data-cp]', { hasText: 'Call Absent Ajay' }).textContent()), 'copilot: messages have an editable draft, the to-do has none and says Add to Tasks');
+    ok(/High/.test(await page.locator('[data-cp]', { hasText: 'Priya Verma' }).textContent()) && /WhatsApp message/.test(await page.locator('[data-cp]', { hasText: 'Priya Verma' }).textContent()), 'copilot: each draft shows who, what kind and the priority');
+    ok((await page.locator('[data-cp]', { hasText: 'Priya Verma' }).locator('[data-act=openMember]').count()) === 1 && (await page.locator('[data-cp]', { hasText: 'Asha Lead' }).locator('a[href="#leads"]').count()) === 1, 'copilot: a member draft opens the member, a lead draft opens Leads');
+    /* an edit survives a refresh of the list */
+    const ta = page.locator('[data-cp]', { hasText: 'Priya Verma' }).locator('textarea');
+    await ta.fill('Hi Priya, renew this week and get a free session.');
+    await page.evaluate(() => { U.cp.t = 'proposed'; render(); }); await page.waitForSelector('[data-cp]');
+    ok((await page.locator('[data-cp]', { hasText: 'Priya Verma' }).locator('textarea').inputValue()) === 'Hi Priya, renew this week and get a free session.', 'copilot: text the owner typed survives a refresh of the page');
+    /* approve the edited message: the server returns the text and number, the owner taps WhatsApp */
+    await page.locator('[data-cp]', { hasText: 'Priya Verma' }).locator('[data-act=cpApprove]').click();
+    await page.waitForSelector('#modals a.btn.wa', { timeout: 10000 });
+    const href = decodeURIComponent(await page.getAttribute('#modals a.btn.wa', 'href'));
+    ok(/wa\.me\/919812345678\?/.test(href) && /renew this week and get a free session/.test(href), 'copilot: approving opens WhatsApp for that member with the edited text: ' + href.slice(0, 80));
+    ok(await page.getAttribute('#modals a.btn.wa', 'target') === '_blank' && /noopener/.test(await page.getAttribute('#modals a.btn.wa', 'rel')), 'copilot: the WhatsApp link opens in a new tab with noopener');
+    const d0 = db.aiDecideCalls[0];
+    ok(Object.keys(d0).sort().join() === 'p_body,p_decision,p_id' && d0.p_decision === 'approve' && d0.p_body === 'Hi Priya, renew this week and get a free session.', 'copilot: approve sends the id, the decision and the edited text');
+    ok(!db.waCalls, 'copilot: nothing is sent from the server');
+    await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 2); await page.click('#modals [data-done]');
+    await page.waitForFunction(() => !document.querySelector('#modals a.btn.wa'));
+    /* approve the to-do: it lands in Tasks */
+    await page.locator('[data-cp]', { hasText: 'Call Absent Ajay' }).locator('[data-act=cpApprove]').click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 1, null, { timeout: 10000 });
+    const d1 = db.aiDecideCalls[1];
+    ok(Object.keys(d1).sort().join() === 'p_decision,p_id' && db.gym_tasks.length === 1 && db.gym_tasks[0].title === 'Call Absent Ajay' && db.gym_tasks[0].priority === 'Medium' && /No visit/.test(db.gym_tasks[0].note), 'copilot: approving a to-do sends no text and adds it to Tasks');
+    ok(!(await page.$('#modals a.btn.wa')), 'copilot: approving a to-do opens no WhatsApp window');
+    /* an empty message is stopped on the phone, before anything is sent */
+    await page.locator('[data-cp]', { hasText: 'Asha Lead' }).locator('textarea').fill('   ');
+    await page.locator('[data-cp]', { hasText: 'Asha Lead' }).locator('[data-act=cpApprove]').click();
+    await cpToast(page, /message is empty/);
+    ok(db.aiDecideCalls.length === 2 && (await page.$$('[data-cp]')).length === 1, 'copilot: an empty message is refused on the page and sends nothing');
+    /* reject */
+    await page.locator('[data-cp]', { hasText: 'Asha Lead' }).locator('[data-act=cpReject]').click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 0, null, { timeout: 10000 });
+    const d2 = db.aiDecideCalls[2];
+    ok(d2.p_decision === 'reject' && !('p_body' in d2) && /No drafts to review/.test(await page.textContent('#view')), 'copilot: reject sends no text and empties the list');
+    /* history keeps what was decided, and the sent text for approved messages only */
+    await page.click('.chip[data-v=history]'); await page.waitForFunction(() => document.querySelectorAll('[data-cp-hist]').length === 3, null, { timeout: 10000 });
+    const hp = page.locator('[data-cp-hist]', { hasText: 'Priya Verma' }), hr = page.locator('[data-cp-hist]', { hasText: 'Asha Lead' });
+    ok(/Approved/.test(await hp.textContent()) && /get a free session/.test(await hp.locator('.cpmsg').textContent()), 'copilot: history shows the approved message with the text that was approved');
+    ok(/Rejected/.test(await hr.textContent()) && (await hr.locator('.cpmsg').count()) === 0 && (await page.$$('[data-act=cpCopy]')).length === 1, 'copilot: a rejected draft shows no text and only the approved message can be copied');
+    await page.evaluate(() => { window.__clip = []; Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (t) => { window.__clip.push(t); } }, configurable: true }); });
+    await page.click('[data-act=cpCopy]'); await page.waitForFunction(() => window.__clip.length === 1);
+    ok((await page.evaluate(() => window.__clip[0])) === 'Hi Priya, renew this week and get a free session.', 'copilot: Copy text copies the approved message');
+    /* nothing to follow up on: no draft, today's run is not used */
+    await page.click('.chip[data-v=proposed]'); await page.waitForSelector('#cpRun');
+    db.cpNext = []; const used0 = db.ai.used; await page.click('#cpRun'); await cpToast(page, /Nobody needs a follow-up/);
+    ok(db.ai.used === used0, 'copilot: when nobody needs a follow-up the run is not counted');
+    /* today's cap */
+    db.ai.used = 40; await page.click('#cpRun'); await cpToast(page, /Today.s limit of 40 runs is used up/);
+    ok((await page.$$('[data-cp]')).length === 0, 'copilot: the daily limit is explained and nothing is added');
+    db.ai.used = 3; db.cpFail = true; await page.click('#cpRun'); await cpToast(page, /could not run/);
+    db.cpFail = false;
+    /* switch off asks first */
+    page.once('dialog', (d) => d.dismiss()); await page.click('[data-act=cpOff]'); await page.waitForTimeout(400);
+    ok(db.aiSetArgs.p_enabled === true, 'copilot: Switch off asks first, and cancel keeps it on');
+    page.once('dialog', (d) => d.accept()); await page.click('[data-act=cpOff]'); await page.waitForSelector('[data-act=cpOn]', { timeout: 10000 });
+    ok(db.aiSetArgs.p_enabled === false && !(await page.$('#cpRun')), 'copilot: switching off sends false and the run button goes away');
+    ok(!db.rpcShapeErrors, 'copilot: every call used the argument names PostgREST needs');
+  });
+  /* 3. another device decided first, an opted-out member, a full inbox, a model key */
+  await session(browser, 'gym_admin', async (page, db) => {
+    const S = cpSeed(db); db.ai = { allowed: true, enabled: true, limit: 40, used: 0, conf: true };
+    S.priya.wa_opt_out = true;
+    const [rP, rA, rL] = cpRows(db, [S.msgP, S.taskA, S.msgL]);
+    await cpEn(page); await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    await page.evaluate(() => (location.hash = 'copilot')); await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 3, null, { timeout: 10000 });
+    ok(/AI model/.test(await page.textContent('.tiles')), 'copilot: with an AI key saved the page says AI model');
+    await page.locator('[data-cp]', { hasText: 'Priya Verma' }).locator('[data-act=cpApprove]').click();
+    await cpToast(page, /opted out of WhatsApp/);
+    ok(db.ai_actions.find((x) => x.id === rP.id).status === 'proposed' && !(await page.$('#modals a.btn.wa')), 'copilot: an opted-out member is refused, no WhatsApp window and the draft stays so it can be rejected');
+    /* another phone approved the lead draft while this page was open */
+    rL.status = 'approved'; rL.final_body = 'Hi Asha, a free trial session is waiting for you.';
+    await page.locator('[data-cp]', { hasText: 'Asha Lead' }).locator('[data-act=cpApprove]').click();
+    await cpToast(page, /already handled/);
+    await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 2, null, { timeout: 10000 });
+    ok(!(await page.$('#modals a.btn.wa')), 'copilot: a draft decided elsewhere says so, the list refreshes and nothing opens');
+    /* a draft deleted elsewhere */
+    db.ai_actions = db.ai_actions.filter((x) => x.id !== rA.id);
+    await page.locator('[data-cp]', { hasText: 'Call Absent Ajay' }).locator('[data-act=cpApprove]').click();
+    await cpToast(page, /That draft is gone/);
+    await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 1, null, { timeout: 10000 });
+    /* a full inbox stops a new run */
+    const many = []; for (let i = 0; i < 29; i++) many.push({ kind: 'task', title: 'Task ' + i, name: 'Absent Ajay', member_id: S.ajay.id });
+    db.ai_actions.push(...cpRows({}, many)); await page.evaluate(() => { bust('aiInbox:proposed', 'aiInbox:history'); render(); });
+    await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 30, null, { timeout: 10000 });
+    const before = db.ai.used; await page.click('#cpRun'); await cpToast(page, /30 drafts waiting/);
+    ok(db.ai.used === before, 'copilot: with 30 drafts waiting a run is refused and not counted');
+    ok(!db.rpcShapeErrors, 'copilot: every call used the argument names PostgREST needs');
+  });
+  /* 4. a locked gym can read but not decide, switch or run */
+  await session(browser, 'gym_admin', async (page, db) => {
+    db.gyms[0].lock_override = 'force_lock';
+    const S = cpSeed(db); db.ai = { allowed: true, enabled: true, limit: 40, used: 0, conf: false }; cpRows(db, [S.msgP, S.taskA]);
+    await cpEn(page); await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    await page.evaluate(() => (location.hash = 'copilot')); await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 2, null, { timeout: 10000 });
+    const dis = await page.$$eval('[data-act=cpApprove],[data-act=cpReject],[data-act=cpRun],[data-act=cpOff]', (b) => b.map((x) => x.disabled));
+    ok(dis.length === 6 && dis.every(Boolean), 'copilot: a locked gym can read its drafts but every button that changes something is disabled');
+  });
+  /* 5. phone width */
+  await session(browser, 'gym_admin', async (page, db) => {
+    const S = cpSeed(db); db.ai = { allowed: true, enabled: true, limit: 40, used: 1, conf: false };
+    cpRows(db, [Object.assign({}, S.msgP, { title: 'A very long heading about a plan that ends soon and needs a renewal conversation today', body: 'Hi Priya, '.repeat(40) }), S.taskA, S.msgL]);
+    await login(page); await page.waitForSelector('#view', { timeout: 15000 });
+    await page.evaluate(() => (location.hash = 'copilot')); await page.waitForFunction(() => document.querySelectorAll('[data-cp]').length === 3, null, { timeout: 10000 });
+    ok(!(await overflow(page)), 'copilot: the page has no horizontal overflow on a phone');
+    await page.click('.chip[data-v=history]'); await page.waitForSelector('.chip[data-v=history][aria-selected=true]'); await page.waitForTimeout(400);
+    ok(!(await overflow(page)), 'copilot: the history has no horizontal overflow on a phone');
+  }, { width: 390, height: 800 });
+  /* 6. the platform admin allows AI for a gym and sets the cap */
+  await session(browser, 'super_admin', async (page, db) => {
+    await cpEn(page); await login(page); await page.waitForSelector('.tiles', { timeout: 15000 }); await page.click('a[href="#gyms"]'); await page.waitForSelector('[data-act=copilotGym]');
+    await page.click('[data-act=copilotGym]'); await page.waitForSelector('#cpLimit');
+    ok(/NOT allowed/.test(await page.textContent('#modals')) && (await page.inputValue('#cpLimit')) === '40' && (await page.isDisabled('#modals [data-o="0"]')), 'copilot admin: a new gym is not allowed, the cap starts at 40 and Stop is disabled');
+    await page.fill('#cpLimit', '501'); await page.click('#modals [data-o="1"]'); await page.waitForTimeout(400);
+    ok(!db.aiSuperArgs && (await page.$$('#cpLimit')).length === 1, 'copilot admin: a cap above 500 is refused and nothing is saved');
+    await page.fill('#cpLimit', '25'); await page.click('#modals [data-o="1"]'); await page.waitForFunction(() => !document.querySelector('#cpLimit'), null, { timeout: 10000 });
+    ok(Object.keys(db.aiSuperArgs).sort().join() === 'p_allowed,p_gym,p_limit' && db.aiSuperArgs.p_gym === db.gyms[0].id && db.aiSuperArgs.p_allowed === true && db.aiSuperArgs.p_limit === 25, 'copilot admin: Allow AI sends the gym, true and the cap');
+    await page.click('[data-act=copilotGym]'); await page.waitForSelector('#cpLimit');
+    ok(/is ALLOWED/.test(await page.textContent('#modals')) && (await page.inputValue('#cpLimit')) === '25' && !(await page.isDisabled('#modals [data-o="0"]')), 'copilot admin: reopened it shows allowed, the cap of 25 and an enabled Stop');
+    await page.click('#modals [data-o="0"]'); await page.waitForFunction(() => !document.querySelector('#cpLimit'), null, { timeout: 10000 });
+    ok(db.aiSuperArgs.p_allowed === false && db.aiSuperArgs.p_limit === null && db.ai.limit === 25, 'copilot admin: Stop sends false and no cap, so the saved cap stays');
+    ok(!db.rpcShapeErrors, 'copilot admin: every call used the argument names PostgREST needs');
+  });
+  /* 7. a trainer cannot see the page in the menu and gets nothing if they type the address */
+  await session(browser, 'trainer', async (page, db) => {
+    await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    ok(!(await page.$('#nav a[href="#copilot"]')), 'copilot: the trainer menu has no copilot page');
+    ok(!(db.cpCalls || []).length && !(db.aiCalls || []).length, 'copilot: a trainer never reaches the copilot function or the ai_ calls');
+  });
 
   console.log('social links and videos');
   const SOC_ROW = (o = {}) => ({ whatsapp: 'https://wa.me/919785300123', instagram: 'https://www.instagram.com/royalthegym/', facebook: 'https://www.facebook.com/royal.the.gym', youtube: 'https://www.youtube.com/@royalthegym', videos: [{ id: 'dQw4w9WgXcQ', title: 'Warm up <b>routine</b>' }, { id: 'abcdefghijk', title: '' }], updated_at: new Date().toISOString(), ...o });
