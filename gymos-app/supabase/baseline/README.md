@@ -1,6 +1,6 @@
 # Schema baseline (reconstruction, 2026-11-30)
 
-The repo holds 14 migration files; the live project has 63 applied migrations. About 49 of them were applied straight to
+The repo holds 15 migration files; the live project has 64 applied migrations. About 49 of them were applied straight to
 the database and never committed (tenancy core, payment ledger, WhatsApp, POS, payroll, class booking, Razorpay, push,
 backend hardening and others). So the migration folder alone cannot rebuild the database. This folder is a
 **reconstruction of the live structure**, written from the catalog, to close most of that gap and to make drift visible.
@@ -12,7 +12,7 @@ backend hardening and others). So the migration folder alone cannot rebuild the 
 | `01_tables.sql` | 53 tables with columns, defaults, identity, 53 primary keys, 20 unique, 193 check constraints, 99 foreign keys, 91 indexes, RLS enabled | restored on an empty Postgres 16 and fingerprinted against live |
 | `02_policies.sql` | 110 row level security policies | same |
 | `03_grants.sql` | table privileges for `anon` and `authenticated` | same |
-| `drift_check.sql` | 12 fingerprints of the live schema, `OK` / `DRIFT` per row | run on live: 12 of 12 OK |
+| `drift_check.sql` | 13 checks of the live schema, `OK` / `DRIFT` per row | run on live (all OK before the guard migration was added; expected values then updated from live) |
 | `verify_stub.sql`, `verify_restore.sh` | minimal Supabase stand-ins and the restore test | - |
 
 Result of the restore test: columns, indexes, policies, RLS and grants fingerprints are identical to live. The constraints
@@ -21,14 +21,16 @@ AND with extra brackets; the logic is the same). Live is Postgres 17.6.
 
 ## What is NOT covered (read this before relying on it)
 
-- **Functions (133) and triggers (25) are not in these files.** Their definitions are 160 KB. They are covered only by a
+- **Functions (134) and triggers (25) are not in these files.** Their definitions are 160 KB. They are covered only by a
   fingerprint (name, signature, security definer, search_path, md5 of the body, execute grants). Restoring needs them
   from the migrations or from a dump. `02_policies.sql` calls six `private.*` helpers (`is_super`, `is_admin_of`,
   `is_staff_of`, `owns_member`, `my_gym`, `gym_is_open`) and `01_tables.sql` needs `private.social_videos_ok(jsonb)`.
 - **Cron jobs (8)**: only names and schedules are fingerprinted. Command text is deliberately never read or stored, it
   can embed credentials.
-- **Data, auth users, storage buckets, edge function source** are not here. Edge function `ai-proxy` exists live with no
-  source in this repo; `wa-dispatch` source is also missing from the repo.
+- **Data, auth users, storage buckets, edge function source** are not here. Edge function `ai-proxy` (created
+  2026-11-23, verify_jwt on) exists live with no source in this repo, and the platform refused to return its source
+  (checked 2026-12-01, tool error on two reads). `wa-dispatch` source IS in the repo (`supabase/functions/wa-dispatch`),
+  but live is v4 and the repo copy was taken from v2: the live source could not be read back to compare.
 - Column level grants on two `profiles` columns are fingerprinted, not reproduced.
 - It is a reconstruction. For a real disaster-recovery copy use the official dump:
   `supabase db dump --linked -f schema.sql` (needs the Supabase CLI and the database password, run on your own machine).
@@ -54,6 +56,15 @@ review, and update the expected values in the same commit.
    editor show `source: dashboard` and a session id.
 3. Dump the drifted category (`pg_policies`, `pg_constraint`, ...) and diff against the file above, then either write a
    migration that restores the intended state or update the baseline if the change was meant.
+
+## Guard against a repeat
+
+`migrations/20261201_guard_against_open_policies.sql` adds an event trigger (`gymos_block_open_policy`) that refuses any
+`CREATE POLICY` / `ALTER POLICY` which would leave a literal `true` policy in schema `public`. Tested on live: an open
+`select`, an open `for all` and `alter policy ... using (true)` are refused with an explanation; a scoped policy
+(`private.is_staff_of(gym_id)`) is accepted. It does not stop `GRANT`, `DROP POLICY`, or a policy that is open in a
+subtler way (for example `using (auth.uid() is not null)`): `drift_check.sql` and review still matter. Switch it off on
+purpose with `drop event trigger gymos_block_open_policy;`.
 
 ## Incident that motivated the policy tripwire
 

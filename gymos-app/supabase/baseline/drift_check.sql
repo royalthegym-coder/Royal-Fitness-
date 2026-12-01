@@ -76,6 +76,10 @@ actual as (
   union all
   select 'always_true_policies', count(*)::text, ''
   from pg_policies where schemaname = 'public' and (qual = 'true' or with_check = 'true')
+  union all
+  -- the guard from migrations/20261201_guard_against_open_policies.sql: must exist and be enabled ('O')
+  select 'guard_event_trigger', count(*)::text, ''
+  from pg_event_trigger where evtname = 'gymos_block_open_policy' and evtenabled = 'O'
 ),
 expected(k, n, h) as (values
   ('columns',              '503', 'c696e382fbc09f1e8018f8899e03a8c7'),
@@ -84,12 +88,13 @@ expected(k, n, h) as (values
   ('policies',             '110', 'abc0a5cd0bcaa08e1740b30c5218b147'),
   ('rls',                  '53',  'e4ac882920afc8644aa0c2f44e8c8222'),
   ('grants',               '109', 'bdb85ec8feba9e37421d82d1ca770b50'),
-  ('functions',            '133', 'e9b8bbd475425b011eeeb8e56ec933e3'),
-  ('function_acl',         '133', '6c07034ce30cdeb985e00b524d14ad1f'),
+  ('functions',            '134', '0e829e21ea397484a724c87f960040ba'),
+  ('function_acl',         '134', 'e18cc51bcdb084b7884da01b5ba68493'),
   ('triggers',             '25',  '38bdd06e46ed9f5e2e820b4ba03aca73'),
   ('cron_jobs',            '8',   'f27d555a32b8f009a66f665df3468ea9'),
   ('column_acl',           '2',   '6612c654c9abf03b77c760c5efe181dd'),
-  ('always_true_policies', '0',   '')
+  ('always_true_policies', '0',   ''),
+  ('guard_event_trigger',  '1',   '')
 )
 select e.k as category, e.n as expected_count, a.n as actual_count,
        case when a.n = e.n and a.h = e.h then 'OK' else 'DRIFT' end as status
