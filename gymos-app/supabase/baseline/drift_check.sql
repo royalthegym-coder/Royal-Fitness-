@@ -10,7 +10,7 @@
 -- After a DELIBERATE migration: run this, review, then replace the expected values below in the same commit.
 -- Scope: the 53 GymOS tables. The five tables tenants, staff, attendance, gym_packages, notifications are not part of
 -- GymOS (created from the dashboard on 2026-11-29, empty, no API grants) and are excluded on purpose.
--- Expected values recorded 2026-11-30 on Postgres 17.6.
+-- Expected values recorded 2026-12-03 on Postgres 17.6 (after migration 20261202_geofence).
 -- On Postgres older than 17 the constraints row differs by one text-only parenthesis (ai_actions_message_chk).
 
 with t as (
@@ -82,14 +82,14 @@ actual as (
   from pg_event_trigger where evtname = 'gymos_block_open_policy' and evtenabled = 'O'
 ),
 expected(k, n, h) as (values
-  ('columns',              '503', 'c696e382fbc09f1e8018f8899e03a8c7'),
-  ('constraints',          '365', '421921e7a680ed9ef49e84dc8b0935ff'),
+  ('columns',              '509', '541b5290ee30d49b2d0a00764fd9b7a6'),
+  ('constraints',          '367', '62d831cb3f1f3dac73e03b275227fc36'),
   ('indexes',              '164', 'cc8520b9d85507d1ade6508ce2661400'),
   ('policies',             '110', 'abc0a5cd0bcaa08e1740b30c5218b147'),
   ('rls',                  '53',  'e4ac882920afc8644aa0c2f44e8c8222'),
   ('grants',               '109', 'bdb85ec8feba9e37421d82d1ca770b50'),
-  ('functions',            '134', '0e829e21ea397484a724c87f960040ba'),
-  ('function_acl',         '134', 'e18cc51bcdb084b7884da01b5ba68493'),
+  ('functions',            '137', 'dfa5ab5c7ca02513055a037e8897aa15'),
+  ('function_acl',         '137', '1d65cda17fa85a986e140244fb5c0b93'),
   ('triggers',             '25',  '38bdd06e46ed9f5e2e820b4ba03aca73'),
   ('cron_jobs',            '8',   'f27d555a32b8f009a66f665df3468ea9'),
   ('column_acl',           '2',   '6612c654c9abf03b77c760c5efe181dd'),

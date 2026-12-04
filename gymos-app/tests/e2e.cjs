@@ -187,6 +187,15 @@ function handler(db, role) {
         if (db.opRefuse || !row) return json({ message: 'action not found or already decided' }, 400);
         row.status = a.p_status; return route.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*' } });
       }
+      /* geo check-in: named scalar arguments (a flat body of other keys is "function not found"); the database decides, the mock replays its answer */
+      if (fn === 'member_geo_checkin' || fn === 'gym_set_geofence') {
+        const want = { member_geo_checkin: ['p_accuracy', 'p_lat', 'p_lng'], gym_set_geofence: ['p_enabled', 'p_lat', 'p_lng', 'p_radius'] }[fn];
+        if (Object.keys(a).sort().join() !== want.join()) { (db.rpcShapeErrors = db.rpcShapeErrors || []).push(fn); return route.fulfill({ status: 404, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ code: 'PGRST202', message: `Could not find the function public.${fn}(${Object.keys(a).sort().join(', ')}) in the schema cache` }) }); }
+        if (fn === 'gym_set_geofence') { db.geoSetArgs = a; Object.assign(db.gyms[0], { geo_lat: a.p_lat, geo_lng: a.p_lng, geo_radius_m: a.p_radius, geo_checkin: a.p_enabled }); return route.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*' } }); }
+        (db.geoCalls = db.geoCalls || []).push(a);
+        if (db.geoSlow) await new Promise((r) => setTimeout(r, 400));
+        return json(db.geoAnswer || { ok: true, already: false, in_at: new Date().toISOString(), distance_m: 40 });
+      }
       /* AI approval gate. Named scalar arguments again: a body with other keys is "function not found". Mirrors supabase/migrations/20261126_ai_gate.sql:
          owner only for settings/inbox/decide, platform admin only for ai_super_set, 'gym is locked' while the gym is locked. */
       if (/^ai_(set_settings|super_set|status|inbox|decide)$/.test(fn)) {
@@ -1289,6 +1298,74 @@ const overflow = (page) => page.evaluate(() => document.documentElement.scrollWi
     await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
     await page.click('a[href="#settings"]'); await page.waitForSelector('[data-act=delErase]', { timeout: 10000 });
     ok(await page.isDisabled('[data-act=delErase]'), 'owner: a locked gym cannot erase, the button is disabled');
+  });
+
+  console.log('geo check-in');
+  const toastHas = (page, re) => page.waitForFunction((src) => [...document.querySelectorAll('.toast')].some((t) => new RegExp(src).test(t.textContent)), re.source, { timeout: 8000 });
+  /* the owner sets the circle: a weak signal is refused, a good one is confirmed, the switch needs a location first, the distance is checked */
+  await session(browser, 'gym_admin', async (page, db) => {
+    await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    await page.context().grantPermissions(['geolocation']);
+    await page.evaluate(() => (location.hash = 'settings')); await page.waitForSelector('[data-act=geoSetHere]', { timeout: 10000 });
+    ok(/Off|बंद/.test(await page.textContent('#view')) && !db.geoSetArgs, 'geo owner: the card is there and the feature is off by default');
+    await page.click('[data-act=geoSettings]'); await page.waitForSelector('#f_enabled'); await page.check('#f_enabled'); await page.click('[data-ok]');
+    await toastHas(page, /Set the gym location first|पहले जिम की लोकेशन सेट करें/);
+    ok(!db.geoSetArgs && !!(await page.$('#mf')), 'geo owner: switching on without a location is refused before anything is sent');
+    await page.click('[data-no]'); await page.waitForSelector('#mf', { state: 'detached' });
+    await page.context().setGeolocation({ latitude: 26.14, longitude: 75.4, accuracy: 200 });
+    await page.click('[data-act=geoSetHere]'); await toastHas(page, /signal is weak|सिग्नल कमज़ोर/);
+    ok(!db.geoSetArgs && !(await page.$('#mf')), 'geo owner: a 200 m accuracy reading is refused, no form, nothing saved');
+    await page.context().setGeolocation({ latitude: 26.14, longitude: 75.4, accuracy: 10 });
+    await page.click('[data-act=geoSetHere]'); await page.waitForSelector('#mf', { timeout: 8000 });
+    ok(/26\.14000, 75\.40000/.test(await page.textContent('#mf')), 'geo owner: the form shows the position about to be saved');
+    await page.click('[data-ok]'); await page.waitForFunction(() => /26\.14000, 75\.40000/.test(document.querySelector('#view').innerText), null, { timeout: 8000 });
+    ok(db.geoSetArgs && Math.abs(db.geoSetArgs.p_lat - 26.14) < 1e-6 && Math.abs(db.geoSetArgs.p_lng - 75.4) < 1e-6 && db.geoSetArgs.p_radius === 150 && db.geoSetArgs.p_enabled === false, 'geo owner: the position is saved with the default 150 m and the switch still off');
+    ok(!(db.rpcShapeErrors || []).length, 'geo owner: the RPC body has exactly the named arguments the database expects');
+    await page.click('[data-act=geoSettings]'); await page.waitForSelector('#f_radius');
+    await page.fill('#f_radius', '20'); await page.click('[data-ok]');
+    ok(!!(await page.$('#mf')) && (await page.textContent('#e_radius')).length > 0, 'geo owner: a 20 m distance is refused inline');
+    await page.fill('#f_radius', '200'); await page.check('#f_enabled'); await page.click('[data-ok]'); await page.waitForSelector('#mf', { state: 'detached' });
+    ok(db.geoSetArgs.p_enabled === true && db.geoSetArgs.p_radius === 200 && Math.abs(db.geoSetArgs.p_lat - 26.14) < 1e-6, 'geo owner: the switch and the 200 m distance are saved with the stored location');
+    await page.waitForFunction(() => /On, within 200 m|चालू, जिम के 200/.test(document.querySelector('#view').innerText), null, { timeout: 8000 });
+    ok(true, 'geo owner: the card now reads on, within 200 m');
+  });
+  /* the member: no button while it is off, one request however many taps, every refusal explained, a blocked location asks for nothing */
+  await session(browser, 'member', async (page, db) => {
+    await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    ok(!(await page.$('[data-act=geoCheckin]')), 'geo member: no check-in button while the owner has not switched it on');
+  });
+  await session(browser, 'member', async (page, db) => {
+    /* the seed already has this member inside the gym today: the card says so instead of offering a second check-in */
+    Object.assign(db.gyms[0], { geo_lat: 26.14, geo_lng: 75.4, geo_radius_m: 150, geo_checkin: true });
+    await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    ok(!(await page.$('[data-act=geoCheckin]')) && /checked in today|आज आप चेक-इन हैं/.test(await page.textContent('#view')), 'geo member: already inside today, so no button and a confirmation instead');
+  });
+  await session(browser, 'member', async (page, db) => {
+    Object.assign(db.gyms[0], { geo_lat: 26.14, geo_lng: 75.4, geo_radius_m: 150, geo_checkin: true }); db.visits = [];
+    await login(page); await page.waitForSelector('.tiles', { timeout: 15000 });
+    await page.waitForSelector('[data-act=geoCheckin]', { timeout: 10000 });
+    await page.context().grantPermissions(['geolocation']); await page.context().setGeolocation({ latitude: 26.14, longitude: 75.4, accuracy: 10 });
+    db.geoSlow = true;
+    await page.click('[data-act=geoCheckin]', { clickCount: 2, delay: 10 });
+    await toastHas(page, /Checked in|चेक-इन हो गया/);
+    ok((db.geoCalls || []).length === 1, 'geo member: a double tap sends one request, not two: ' + (db.geoCalls || []).length);
+    ok(Math.abs(db.geoCalls[0].p_lat - 26.14) < 1e-6 && Math.abs(db.geoCalls[0].p_lng - 75.4) < 1e-6 && db.geoCalls[0].p_accuracy > 0 && db.geoCalls[0].p_accuracy <= 20, 'geo member: the request carries latitude, longitude and the reported accuracy');
+    db.geoSlow = false;
+    for (const [ans, re, label] of [
+      [{ ok: false, reason: 'too_far', distance_m: 1110, radius_m: 150 }, /1110 m|1110 मीटर/, 'too far shows the distance'],
+      [{ ok: false, reason: 'inactive' }, /not active|चालू नहीं/, 'an ended plan says so'],
+      [{ ok: false, reason: 'weak_signal' }, /GPS signal is weak|GPS सिग्नल कमज़ोर/, 'a weak signal says so'],
+      [{ ok: false, reason: 'too_many' }, /4 times|4 बार/, 'the daily limit says so'],
+      [{ ok: false, reason: 'off' }, /front desk|रिसेप्शन/, 'a switched-off gym points to the front desk'],
+      [{ ok: true, already: true }, /already checked in|पहले से चेक-इन/, 'a repeat says already checked in'],
+    ]) {
+      db.geoAnswer = ans; await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+      await page.click('[data-act=geoCheckin]'); await toastHas(page, re); ok(true, 'geo member: ' + label);
+    }
+    const before = (db.geoCalls || []).length;
+    await page.context().clearPermissions(); await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+    await page.click('[data-act=geoCheckin]'); await toastHas(page, /Location is blocked|लोकेशन बंद है/);
+    ok((db.geoCalls || []).length === before, 'geo member: a blocked location explains how to allow it and sends nothing');
   });
 
   console.log('AI operator');

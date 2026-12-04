@@ -250,7 +250,12 @@ create table public.gyms (
   referral_reward_days integer default 0 not null,
   rz_account_id text,
   maps_url text,
+  geo_lat double precision,
+  geo_lng double precision,
+  geo_radius_m integer default 150 not null,
+  geo_checkin boolean default false not null,
   constraint gyms_pkey PRIMARY KEY (id),
+  constraint gyms_geo_check CHECK ((((geo_lat IS NULL) OR ((geo_lat >= ('-90'::integer)::double precision) AND (geo_lat <= (90)::double precision))) AND ((geo_lng IS NULL) OR ((geo_lng >= ('-180'::integer)::double precision) AND (geo_lng <= (180)::double precision))) AND ((geo_radius_m >= 30) AND (geo_radius_m <= 1000)) AND ((NOT geo_checkin) OR ((geo_lat IS NOT NULL) AND (geo_lng IS NOT NULL))))),
   constraint gyms_lock_override_check CHECK ((lock_override = ANY (ARRAY['none'::text, 'force_lock'::text, 'force_unlock'::text]))),
   constraint gyms_maps_url_check CHECK (((maps_url IS NULL) OR ((length(maps_url) <= 500) AND (maps_url ~ '^https://(www\.google\.com/maps|google\.com/maps|maps\.google\.com|maps\.app\.goo\.gl|goo\.gl/maps|g\.page)([/?][^[:space:]]*)?$'::text)))),
   constraint gyms_name_check CHECK (((char_length(name) >= 2) AND (char_length(name) <= 120))),
@@ -841,8 +846,11 @@ create table public.visits (
   member_id uuid not null,
   in_at timestamp with time zone default now() not null,
   out_at timestamp with time zone,
+  via text default 'staff'::text not null,
+  geo_m integer,
   constraint visits_pkey PRIMARY KEY (id),
-  constraint visits_check CHECK (((out_at IS NULL) OR (out_at >= in_at)))
+  constraint visits_check CHECK (((out_at IS NULL) OR (out_at >= in_at))),
+  constraint visits_via_check CHECK ((via = ANY (ARRAY['staff'::text, 'qr'::text, 'geo'::text])))
 );
 create table public.wa_log (
   id bigint generated always as identity not null,

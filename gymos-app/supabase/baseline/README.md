@@ -1,6 +1,6 @@
 # Schema baseline (reconstruction, 2026-11-30)
 
-The repo holds 15 migration files; the live project has 64 applied migrations. About 49 of them were applied straight to
+The repo holds 16 migration files; the live project has 65 applied migrations. About 49 of them were applied straight to
 the database and never committed (tenancy core, payment ledger, WhatsApp, POS, payroll, class booking, Razorpay, push,
 backend hardening and others). So the migration folder alone cannot rebuild the database. This folder is a
 **reconstruction of the live structure**, written from the catalog, to close most of that gap and to make drift visible.
@@ -9,7 +9,7 @@ backend hardening and others). So the migration folder alone cannot rebuild the 
 
 | File | Content | Verified how |
 |---|---|---|
-| `01_tables.sql` | 53 tables with columns, defaults, identity, 53 primary keys, 20 unique, 193 check constraints, 99 foreign keys, 91 indexes, RLS enabled | restored on an empty Postgres 16 and fingerprinted against live |
+| `01_tables.sql` | 53 tables with columns, defaults, identity, 53 primary keys, 20 unique, 195 check constraints, 99 foreign keys, 91 indexes, RLS enabled | restored on an empty Postgres 16 and fingerprinted against live |
 | `02_policies.sql` | 110 row level security policies | same |
 | `03_grants.sql` | table privileges for `anon` and `authenticated` | same |
 | `drift_check.sql` | 13 checks of the live schema, `OK` / `DRIFT` per row | run on live (all OK before the guard migration was added; expected values then updated from live) |
@@ -21,7 +21,7 @@ AND with extra brackets; the logic is the same). Live is Postgres 17.6.
 
 ## What is NOT covered (read this before relying on it)
 
-- **Functions (134) and triggers (25) are not in these files.** Their definitions are 160 KB. They are covered only by a
+- **Functions (137) and triggers (25) are not in these files.** Their definitions are 160 KB. They are covered only by a
   fingerprint (name, signature, security definer, search_path, md5 of the body, execute grants). Restoring needs them
   from the migrations or from a dump. `02_policies.sql` calls six `private.*` helpers (`is_super`, `is_admin_of`,
   `is_staff_of`, `owns_member`, `my_gym`, `gym_is_open`) and `01_tables.sql` needs `private.social_videos_ok(jsonb)`.

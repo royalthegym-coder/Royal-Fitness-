@@ -119,6 +119,7 @@ const ACTIONS = {
   copyUpi: () => copyText(upiOf(), L('UPI ID copied', 'UPI आईडी कॉपी हुई')),
   copyEnquiry: () => copyText(enquiryUrl(), L('Link copied', 'लिंक कॉपी हुआ')),
   opDone: (d) => opDecide(d.id, 'done'), opSkip: (d) => opDecide(d.id, 'skipped'), opScan: () => opScan(), opSettings: () => opSettingsForm(),
+  geoCheckin: () => geoCheckin(), geoSetHere: () => geoSetHere(), geoSettings: () => geoSettingsForm(),
   chip: (d) => { CHIP[d.key] && CHIP[d.key](d.v); render(); },
   page: (d) => { const s = U[d.key]; if (s) { s.page = Math.max(1, s.page + Number(d.d)); render(); } },
   retry: () => { bust(); CTX.profile ? render() : enter(); },
